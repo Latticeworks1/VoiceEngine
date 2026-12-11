@@ -1,0 +1,9 @@
+build/
+dist/
+demo/
+twomic/
+__pycache__/
+*.wav
+*.log
+profile.json
+.DS_Store

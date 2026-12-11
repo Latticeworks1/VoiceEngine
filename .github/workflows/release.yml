@@ -1,0 +1,91 @@
+name: Release build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S plugin -B build -A x64
+      - name: Build
+        run: cmake --build build --config Release --target VoiceEngine_VST3 EngineTest HostCheck -j 4
+      - name: Test the engine
+        shell: bash
+        run: build/Release/EngineTest.exe
+      - name: Load the VST3 in a host
+        shell: bash
+        run: build/HostCheck_artefacts/Release/HostCheck.exe "$PWD/build/VoiceEngine_artefacts/Release/VST3/VoiceEngine.vst3"
+      - name: Check that no Visual C++ Redistributable is needed
+        shell: bash
+        run: |
+          DLL=build/VoiceEngine_artefacts/Release/VST3/VoiceEngine.vst3/Contents/x86_64-win/VoiceEngine.vst3
+          test -f "$DLL"
+          ! grep -aqiE 'vcruntime140|msvcp140' "$DLL"
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist\package | Out-Null
+          Copy-Item -Recurse build\VoiceEngine_artefacts\Release\VST3\VoiceEngine.vst3 dist\package
+          Copy-Item README.md, LICENSE dist\package
+          Compress-Archive dist\package\* dist\VoiceEngine-windows.zip
+          choco install innosetup --no-progress -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=0.1.0" "/DSourceDir=$PWD\dist\package" "/DRepoDir=$PWD" "/O$PWD\dist" installer\VoiceEngine.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test the installer
+        shell: pwsh
+        run: |
+          $dll = "$env:CommonProgramFiles\VST3\VoiceEngine.vst3\Contents\x86_64-win\VoiceEngine.vst3"
+          $p = Start-Process dist\VoiceEngine-windows-setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
+          if (-not (Test-Path $dll)) { throw "plugin not installed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/VoiceEngine-windows.zip
+            dist/VoiceEngine-windows-setup.exe
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -S plugin -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build build --target VoiceEngine_VST3 EngineTest HostCheck -j 4
+      - name: Test
+        run: |
+          build/EngineTest
+          build/HostCheck_artefacts/Release/HostCheck "$PWD/build/VoiceEngine_artefacts/Release/VST3/VoiceEngine.vst3"
+      - name: Package
+        run: |
+          mkdir dist
+          codesign --force --deep -s - build/VoiceEngine_artefacts/Release/VST3/VoiceEngine.vst3
+          ditto -c -k --keepParent build/VoiceEngine_artefacts/Release/VST3/VoiceEngine.vst3 dist/VoiceEngine-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/VoiceEngine-macOS.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "VoiceEngine $GITHUB_REF_NAME" --notes "Unsigned VST3 builds for Windows (x64) and macOS."
